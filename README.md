@@ -28,4 +28,5 @@ Typing invoices into a spreadsheet is slow and easy to get wrong, and a wrong to
 
 - It runs on the laptop only. There is no hosted instance for a client to use.
 - The form has no authentication. That is fine for a demo and needed before a real client uploads invoices.
-- **To add:** the workflow JSON and one sample invoice to test with.
+- **Included:** `workflows/invoice-extraction.json`, an n8n export you import into your own n8n. It is not a runnable app, and the credentials were removed before publishing: the Authorization and Content-Type header values are placeholders, so set Content-Type to `application/json` and paste your own OpenRouter key into Authorization after importing.
+- **To add:** one sample invoice to test with.
