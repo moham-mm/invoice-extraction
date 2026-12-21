@@ -1,0 +1,800 @@
+{
+ "name": "Invoice & receipt extraction (needs review routing)",
+ "nodes": [
+  {
+   "parameters": {
+    "content": "## Setup (5 minutes, once)\n\n**1. OpenRouter key.** Click \"OpenRouter extract\" -> Header Auth -> Authorization -> replace `PASTE_YOUR_OPENROUTER_API_KEY` with your OpenRouter key (starts with `sk-or-v1-`). Keep the word `Bearer` and the space before the key.\n\n**2. Google Sheet.** The two Google Sheets nodes point at \"Invoice extraction log\" (already created, tabs \"Invoices\" and \"Needs review\"). Open each Sheets node and pick your Google Sheets credential. If it says permission denied, open the sheet and Share it (Editor) with the Google account behind that credential.\n\n**3. Save and activate.** Then open the form URL from the \"Invoice upload form\" node and upload a file.\n\n**Test files** are in the kit folder: inv-001 (clean PDF), inv-002 (photo of a receipt), inv-003 (messy scan - should land in \"Needs review\").\n\n**Model:** `google/gemma-4-31b-it:free` (free on OpenRouter, reads text and images). If it is rate-limited, change the `model` value in the two \"Build request\" Code nodes to `nvidia/nemotron-3.5-super-vl:free` or `openrouter/free`.",
+    "height": 460,
+    "width": 620,
+    "color": 4
+   },
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "position": [
+    0,
+    0
+   ],
+   "name": "Setup",
+   "id": "e433ad05-9373-4479-a3da-fbc6b4b6ae0a"
+  },
+  {
+   "parameters": {
+    "content": "## Sheet columns (both tabs are identical)\n\nreceived_at | source_file | source_type | vendor_name | document_type | invoice_number | invoice_date | due_date | currency | subtotal | tax | total | payment_method | line_items_count | confidence | needs_review | review_reason | model_notes\n\nThe two \"Build request\" Code nodes must output field names identical to these headers (they do). If you rename a column, rename it in the Code node too.",
+    "height": 220,
+    "width": 620,
+    "color": 5
+   },
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "position": [
+    1344,
+    288
+   ],
+   "name": "Sheet columns",
+   "id": "0a9dea02-3ea5-4b2b-88db-a778feef144e"
+  },
+  {
+   "parameters": {
+    "formTitle": "Invoice / receipt extraction",
+    "formDescription": "Upload one invoice or receipt (PDF, JPG or PNG). Fields are extracted and logged in Google Sheets; anything uncertain goes to the Needs review tab.",
+    "formFields": {
+     "values": [
+      {
+       "fieldLabel": "invoice",
+       "fieldType": "file",
+       "acceptFileTypes": ".pdf,.png,.jpg,.jpeg,.webp",
+       "requiredField": true
+      }
+     ]
+    },
+    "options": {
+     "appendAttribution": false
+    }
+   },
+   "type": "n8n-nodes-base.formTrigger",
+   "typeVersion": 2.2,
+   "webhookId": "c47544a6-52f7-4e74-8b15-c3a0f9233511",
+   "position": [
+    0,
+    640
+   ],
+   "name": "Invoice upload form",
+   "id": "7b5ae24e-f88d-4b5d-b222-ab86acb8766c"
+  },
+  {
+   "parameters": {
+    "jsCode": "const item = $input.first();\nconst bin = item.binary && item.binary.invoice;\nconst mime = bin ? (bin.mimeType || '') : '';\nconst name = bin ? (bin.fileName || '') : '';\nif (!bin) {\n  throw new Error('No file arrived on binary property \"invoice\". The form field label must be exactly \"invoice\".');\n}\nconst isPdf = /pdf/i.test(mime) || /\\.pdf$/i.test(name);\nreturn [{ json: { ...item.json, is_pdf: isPdf, file_name: name, mime_type: mime }, binary: item.binary }];"
+   },
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    224,
+    640
+   ],
+   "name": "Check file type",
+   "id": "b493b993-06a5-4773-b564-f31d16006a57"
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-pdf",
+       "leftValue": "={{ $json.is_pdf }}",
+       "rightValue": "",
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    448,
+    640
+   ],
+   "name": "Is it a PDF?",
+   "id": "26ef778c-5617-498a-9571-8a6d6ad5eb1e"
+  },
+  {
+   "parameters": {
+    "operation": "pdf",
+    "binaryPropertyName": "invoice",
+    "options": {}
+   },
+   "type": "n8n-nodes-base.extractFromFile",
+   "typeVersion": 1,
+   "position": [
+    688,
+    480
+   ],
+   "name": "Extract PDF text",
+   "id": "4ead102f-e09b-4e36-9cf1-6eacce6fbd4c"
+  },
+  {
+   "parameters": {
+    "jsCode": "const SYSTEM = [\n  'You extract structured data from invoices and receipts.',\n  'Return ONLY a JSON object. No prose, no markdown fences, no explanation.',\n  'Schema:',\n  '{\"vendor_name\": string|null, \"document_type\": \"invoice\"|\"receipt\"|\"unknown\", \"invoice_number\": string|null, \"invoice_date\": \"YYYY-MM-DD\"|null, \"due_date\": \"YYYY-MM-DD\"|null, \"currency\": \"ISO 4217 code\"|null, \"subtotal\": number|null, \"tax\": number|null, \"total\": number|null, \"payment_method\": string|null, \"line_items_count\": number, \"confidence\": number, \"notes\": string}',\n  'Rules:',\n  '- Copy values exactly as printed. Never invent, guess or compute a value that is not printed on the document.',\n  '- If a field is missing, unreadable or ambiguous, use null and say why in \"notes\".',\n  '- Dates must be YYYY-MM-DD. If day and month are ambiguous, read them day/month/year and say so in \"notes\".',\n  '- \"total\" is the final amount payable including tax. Numbers only: no currency symbols, dot as the decimal separator, no thousands separators.',\n  '- \"line_items_count\" is the number of distinct line items you can see. Use 0 if none are visible.',\n  '- \"confidence\" is a number between 0 and 1: how sure you are that every field is correct.'\n].join('\\n');\n\nconst MODEL = 'nvidia/nemotron-3.5-lightning:free';\nconst items = $input.all();\nconst out = [];\nfor (const item of items) {\n  let text = item.json.text !== undefined ? item.json.text : (item.json.data !== undefined ? item.json.data : '');\n  if (Array.isArray(text)) text = text.join('\\n');\n  if (typeof text !== 'string') text = JSON.stringify(text);\n  text = text.replace(/\\r/g, '').slice(0, 14000);\n  const fileName = (item.binary && item.binary.invoice && item.binary.invoice.fileName) || 'upload.pdf';\n  out.push({\n    json: {\n      model: MODEL,\n      source_file: fileName,\n      source_type: 'pdf',\n      text_len: text.length,\n      messages: [\n        { role: 'system', content: SYSTEM },\n        { role: 'user', content: 'File name: ' + fileName + '\\n\\nDOCUMENT TEXT:\\n' + text }\n      ]\n    }\n  });\n}\nreturn out;\n"
+   },
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    912,
+    480
+   ],
+   "name": "Build request (PDF)",
+   "id": "285db0c3-6f3d-4293-9bd3-e51ecbe0f208"
+  },
+  {
+   "parameters": {
+    "jsCode": "const SYSTEM = [\n  'You extract structured data from invoices and receipts.',\n  'Return ONLY a JSON object. No prose, no markdown fences, no explanation.',\n  'Schema:',\n  '{\"vendor_name\": string|null, \"document_type\": \"invoice\"|\"receipt\"|\"unknown\", \"invoice_number\": string|null, \"invoice_date\": \"YYYY-MM-DD\"|null, \"due_date\": \"YYYY-MM-DD\"|null, \"currency\": \"ISO 4217 code\"|null, \"subtotal\": number|null, \"tax\": number|null, \"total\": number|null, \"payment_method\": string|null, \"line_items_count\": number, \"confidence\": number, \"notes\": string}',\n  'Rules:',\n  '- Copy values exactly as printed. Never invent, guess or compute a value that is not printed on the document.',\n  '- If a field is missing, unreadable or ambiguous, use null and say why in \"notes\".',\n  '- Dates must be YYYY-MM-DD. If day and month are ambiguous, read them day/month/year and say so in \"notes\".',\n  '- \"total\" is the final amount payable including tax. Numbers only: no currency symbols, dot as the decimal separator, no thousands separators.',\n  '- \"line_items_count\" is the number of distinct line items you can see. Use 0 if none are visible.',\n  '- \"confidence\" is a number between 0 and 1: how sure you are that every field is correct.'\n].join('\\n');\n\nconst MODEL = 'openrouter/free';\nconst items = $input.all();\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const bin = item.binary && item.binary.invoice;\n  if (!bin) {\n    throw new Error('No uploaded file found on binary property \"invoice\". Check that the form field label is exactly \"invoice\".');\n  }\n  const buffer = await this.helpers.getBinaryDataBuffer(i, 'invoice');\n  const mime = bin.mimeType || 'image/jpeg';\n  const dataUri = 'data:' + mime + ';base64,' + buffer.toString('base64');\n  const fileName = bin.fileName || 'upload.jpg';\n  out.push({\n    json: {\n      model: MODEL,\n      source_file: fileName,\n      source_type: 'image',\n      text_len: 0,\n      messages: [\n        { role: 'system', content: SYSTEM },\n        {\n          role: 'user',\n          content: [\n            { type: 'text', text: 'Read this scanned invoice or receipt and extract the fields. File name: ' + fileName },\n            { type: 'image_url', image_url: { url: dataUri } }\n          ]\n        }\n      ]\n    }\n  });\n}\nreturn out;\n"
+   },
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    704,
+    800
+   ],
+   "name": "Build request (image)",
+   "id": "9cacadfd-e2c6-4238-8d7c-0ca809b2b8d4"
+  },
+  {
+   "parameters": {
+    "method": "POST",
+    "url": "https://openrouter.ai/api/v1/chat/completions",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "Authorization",
+       "value": "<REDACTED>"
+      },
+      {
+       "name": "Content-Type",
+       "value": "<REDACTED>"
+      }
+     ]
+    },
+    "sendBody": true,
+    "specifyBody": "json",
+    "jsonBody": "={{ JSON.stringify({ model: $json.model, messages: $json.messages, temperature: 0, max_tokens: 4000, response_format: { type: \"json_object\" } }) }}\n",
+    "options": {
+     "batching": {
+      "batch": {
+       "batchSize": 100,
+       "batchInterval": 3000
+      }
+     },
+     "timeout": 90000
+    }
+   },
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "retryOnFail": true,
+   "maxTries": 2,
+   "waitBetweenTries": 3000,
+   "position": [
+    1104,
+    640
+   ],
+   "name": "OpenRouter extract",
+   "id": "c5298a65-dd55-499b-b434-ba8f98b8a9ec",
+   "onError": "continueRegularOutput"
+  },
+  {
+   "parameters": {
+    "jsCode": "function metaFromPredecessors() {\n  const names = ['Build request (PDF)', 'Build request (image)'];\n  for (const name of names) {\n    try {\n      const rows = $(name).all();\n      if (rows && rows.length && rows[0].json) return rows[0].json;\n    } catch (e) {\n      // that branch did not run for this item\n    }\n  }\n  return {};\n}\n\nfunction numOrNull(v) {\n  if (v === null || v === undefined) return null;\n  if (typeof v === 'number') return isFinite(v) ? v : null;\n  const cleaned = String(v).replace(/[^0-9.,-]/g, '').replace(/,(?=\\d{3}\\b)/g, '').replace(',', '.');\n  if (cleaned === '' || cleaned === '-' || cleaned === '.') return null;\n  const n = Number(cleaned);\n  return isFinite(n) ? n : null;\n}\n\nfunction str(v) {\n  if (v === null || v === undefined) return '';\n  return String(v).trim();\n}\n\nfunction isoDate(v) {\n  const s = str(v);\n  if (!s) return '';\n  if (/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return s;\n  const m = s.match(/^(\\d{1,2})[\\/.\\-](\\d{1,2})[\\/.\\-](\\d{4})$/);\n  if (m) {\n    const d = m[1].padStart(2, '0');\n    const mo = m[2].padStart(2, '0');\n    return m[3] + '-' + mo + '-' + d;\n  }\n  const parsed = new Date(s);\n  if (!isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);\n  return '';\n}\n\nconst meta = metaFromPredecessors();\nconst out = [];\n\nfor (const item of $input.all()) {\n  const resp = item.json || {};\n  const reasons = [];\n  let data = null;\n  let raw = '';\n\n  if (resp.error) {\n    const msg = resp.error.message || resp.error.description || JSON.stringify(resp.error);\n    reasons.push('model call failed: ' + String(msg).slice(0, 250));\n  } else {\n    const choice = resp.choices && resp.choices[0] ? resp.choices[0] : null;\n    raw = choice && choice.message ? choice.message.content : '';\n    if (Array.isArray(raw)) raw = raw.map((p) => (p && p.text) || '').join('\\n');\n    let txt = String(raw || '').trim();\n    txt = txt.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();\n    const first = txt.indexOf('{');\n    const last = txt.lastIndexOf('}');\n    if (first === -1 || last === -1 || last <= first) {\n      reasons.push('model did not return JSON');\n    } else {\n      try {\n        data = JSON.parse(txt.slice(first, last + 1));\n      } catch (e) {\n        reasons.push('model returned JSON that did not parse: ' + e.message);\n      }\n    }\n  }\n\n  const d = data || {};\n  const vendor = str(d.vendor_name);\n  const docType = str(d.document_type).toLowerCase();\n  const invoiceNumber = str(d.invoice_number);\n  const invoiceDate = isoDate(d.invoice_date);\n  const dueDate = isoDate(d.due_date);\n  const currency = str(d.currency).toUpperCase().slice(0, 3);\n  const subtotal = numOrNull(d.subtotal);\n  const tax = numOrNull(d.tax);\n  const total = numOrNull(d.total);\n  const payment = str(d.payment_method);\n  const lines = numOrNull(d.line_items_count);\n  const confidence = numOrNull(d.confidence);\n  const notes = str(d.notes).slice(0, 400);\n\n  if (data) {\n    if (!vendor) reasons.push('no vendor name found');\n    if (!total && total !== 0) reasons.push('no total amount found');\n    if (!invoiceDate) reasons.push('invoice date missing or unreadable');\n    if (!/^[A-Z]{3}$/.test(currency)) reasons.push('currency missing or not a 3-letter code');\n    if (confidence !== null && confidence < 0.6) reasons.push('low model confidence (' + confidence + ')');\n    if (subtotal !== null && tax !== null && total !== null) {\n      const diff = Math.abs(subtotal + tax - total);\n      if (diff > Math.max(0.05, total * 0.01)) {\n        reasons.push('subtotal + tax does not equal total (off by ' + diff.toFixed(2) + ')');\n      }\n    }\n  }\n\n  const textLen = Number(meta.text_len || 0);\n  if (meta.source_type === 'pdf' && textLen < 120) {\n    reasons.push('little or no text extracted from the PDF, it may be a scan (upload it as an image instead)');\n  }\n\n  const unique = reasons.filter((r, i) => reasons.indexOf(r) === i);\n\n  out.push({\n    json: {\n      received_at: new Date().toISOString(),\n      source_file: str(meta.source_file) || 'unknown',\n      source_type: str(meta.source_type) || 'unknown',\n      vendor_name: vendor,\n      document_type: docType === 'invoice' || docType === 'receipt' ? docType : 'unknown',\n      invoice_number: invoiceNumber,\n      invoice_date: invoiceDate,\n      due_date: dueDate,\n      currency: /^[A-Z]{3}$/.test(currency) ? currency : '',\n      subtotal: subtotal === null ? '' : subtotal,\n      tax: tax === null ? '' : tax,\n      total: total === null ? '' : total,\n      payment_method: payment,\n      line_items_count: lines === null ? '' : lines,\n      confidence: confidence === null ? '' : confidence,\n      needs_review: unique.length > 0,\n      review_reason: unique.join('; '),\n      model_notes: notes\n    }\n  });\n}\n\nreturn out;\n"
+   },
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1328,
+    640
+   ],
+   "name": "Parse & validate",
+   "id": "d73259ef-4d50-4c1b-984d-491d0a292513"
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "loose",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "needs-review",
+       "leftValue": "={{ $json.needs_review }}",
+       "rightValue": "",
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    1536,
+    640
+   ],
+   "name": "Needs review?",
+   "id": "58565ad7-f3b2-490a-9e14-bcd14c85878e"
+  },
+  {
+   "parameters": {
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "<REDACTED>",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Needs review",
+     "mode": "name"
+    },
+    "columns": {
+     "mappingMode": "autoMapInputData",
+     "value": {},
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "source_file",
+       "displayName": "source_file",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "source_type",
+       "displayName": "source_type",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "vendor_name",
+       "displayName": "vendor_name",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "document_type",
+       "displayName": "document_type",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "invoice_number",
+       "displayName": "invoice_number",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "invoice_date",
+       "displayName": "invoice_date",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "due_date",
+       "displayName": "due_date",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "currency",
+       "displayName": "currency",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "subtotal",
+       "displayName": "subtotal",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "tax",
+       "displayName": "tax",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "total",
+       "displayName": "total",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "payment_method",
+       "displayName": "payment_method",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "line_items_count",
+       "displayName": "line_items_count",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "confidence",
+       "displayName": "confidence",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "needs_review",
+       "displayName": "needs_review",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "review_reason",
+       "displayName": "review_reason",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "model_notes",
+       "displayName": "model_notes",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    },
+    "options": {}
+   },
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1760,
+    544
+   ],
+   "name": "Log to Needs review",
+   "id": "d5f7737a-3143-44f3-be85-a95f82086c1c",
+   "onError": "continueRegularOutput"
+  },
+  {
+   "parameters": {
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "<REDACTED>",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Invoices",
+     "mode": "name"
+    },
+    "columns": {
+     "mappingMode": "autoMapInputData",
+     "value": {},
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "source_file",
+       "displayName": "source_file",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "source_type",
+       "displayName": "source_type",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "vendor_name",
+       "displayName": "vendor_name",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "document_type",
+       "displayName": "document_type",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "invoice_number",
+       "displayName": "invoice_number",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "invoice_date",
+       "displayName": "invoice_date",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "due_date",
+       "displayName": "due_date",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "currency",
+       "displayName": "currency",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "subtotal",
+       "displayName": "subtotal",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "tax",
+       "displayName": "tax",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "total",
+       "displayName": "total",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "payment_method",
+       "displayName": "payment_method",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "line_items_count",
+       "displayName": "line_items_count",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "confidence",
+       "displayName": "confidence",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "needs_review",
+       "displayName": "needs_review",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "review_reason",
+       "displayName": "review_reason",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      },
+      {
+       "id": "model_notes",
+       "displayName": "model_notes",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true,
+       "removed": false
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    },
+    "options": {}
+   },
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1808,
+    768
+   ],
+   "name": "Log to Invoices",
+   "id": "31b03128-dacd-4573-a31b-cc84fc3e293c",
+   "onError": "continueRegularOutput"
+  }
+ ],
+ "pinData": {},
+ "connections": {
+  "Invoice upload form": {
+   "main": [
+    [
+     {
+      "node": "Check file type",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Check file type": {
+   "main": [
+    [
+     {
+      "node": "Is it a PDF?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is it a PDF?": {
+   "main": [
+    [
+     {
+      "node": "Extract PDF text",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Build request (image)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Extract PDF text": {
+   "main": [
+    [
+     {
+      "node": "Build request (PDF)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build request (PDF)": {
+   "main": [
+    [
+     {
+      "node": "OpenRouter extract",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build request (image)": {
+   "main": [
+    [
+     {
+      "node": "OpenRouter extract",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "OpenRouter extract": {
+   "main": [
+    [
+     {
+      "node": "Parse & validate",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Parse & validate": {
+   "main": [
+    [
+     {
+      "node": "Needs review?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Needs review?": {
+   "main": [
+    [
+     {
+      "node": "Log to Needs review",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to Invoices",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "active": false,
+ "settings": {
+  "executionOrder": "v1",
+  "binaryMode": "separate"
+ },
+ "versionId": "dc3de6c4-fa49-4804-904a-32af4935bd1e",
+ "meta": {
+  "templateCredsSetupCompleted": true,
+  "instanceId": "9b3b962784b4b196414ae238b3b1f10b960175ad39eb72b3db4b8f3354bec5d1"
+ },
+ "nodeGroups": [],
+ "id": "5XJUY3zZVG5iEfDo",
+ "tags": []
+}
