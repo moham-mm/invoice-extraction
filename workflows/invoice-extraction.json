@@ -162,7 +162,7 @@
       },
       {
        "name": "Content-Type",
-       "value": "<REDACTED>"
+       "value": "application/json"
       }
      ]
     },
